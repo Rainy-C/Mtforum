@@ -366,7 +366,22 @@ object ContentParser {
             next(doc, page),
             previous(doc, page),
             ForumParser.formhash(html),
+            recommendState(doc),
         )
+    }
+
+    /**
+     * Comiis toggles the footer like icon between f_b (not recommended) and
+     * f_a (recommended for the current viewer). The class is absent on other
+     * themes, where the state stays unknown instead of being guessed.
+     */
+    internal fun recommendState(doc: Element): Boolean? {
+        val node = doc.selectFirst(".comiis_recommend_color") ?: return null
+        return when {
+            node.hasClass("f_a") -> true
+            node.hasClass("f_b") -> false
+            else -> null
+        }
     }
 
     private val labels =

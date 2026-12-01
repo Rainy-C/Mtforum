@@ -152,7 +152,16 @@ class ForumRepository(val cookies: ForumCookies, val verification: VerificationC
             page = raw(request)
             if (ForumParser.isChallenge(page.body, page.type)) throw ForumException("论坛仍要求验证，请重试")
         }
-        if (page.status !in 200..299) throw ForumException("论坛请求失败（${page.status}）")
+        if (page.status !in 200..299) {
+            // Discuz returns 404/410 with a real explanation for missing,
+            // deleted or moderated threads. Surface that instead of a bare code.
+            val message =
+                runCatching { ForumParser.message(page.body) }.getOrNull()
+                    ?.trim()
+                    ?.take(200)
+                    ?.takeIf(String::isNotBlank)
+            throw ForumException(message ?: "论坛请求失败（${page.status}）")
+        }
         return page
     }
 
@@ -698,6 +707,65 @@ class ForumRepository(val cookies: ForumCookies, val verification: VerificationC
         if (isThreadFavorited(tid)) return TopicActionResult("收藏成功", true)
         throw reported.exceptionOrNull()
             ?: ForumException("论坛未确认收藏状态，请检查收藏列表")
+    }
+
+    /**
+     * Cancel a thread recommendation. Comiis uses its app plugin for this;
+     * Discuz's do=subtract is the separate "踩" action and must not be used as
+     * a like toggle. The plugin answers with an empty body, so the result is
+     * confirmed from the viewer-specific footer state on the thread page.
+     */
+    suspend fun unrecommendThread(tid: String): TopicActionResult {
+        if (!cookies.hasSession()) throw SessionExpiredException()
+        require(tid.isNotBlank() && tid.all(Char::isDigit))
+        val ref = "$BaseUrl/thread-$tid-1-1.html"
+        val url =
+            "$BaseUrl/plugin.php"
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("id", "comiis_app")
+                .addQueryParameter("comiis", "re_recommend")
+                .addQueryParameter("tid", tid)
+                .addQueryParameter("inajax", "1")
+                .build()
+        val response =
+            request(
+                Request.Builder()
+                    .url(url)
+                    .header("Referer", ref)
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .build()
+            )
+        val message = ForumParser.message(response).trim()
+        if (
+            response.contains("member.php?mod=logging&action=login") ||
+                Regex("请先登录|未登录").containsMatchIn(message)
+        )
+            throw SessionExpiredException()
+        if (Regex("无权|不允许|禁止|验证码").containsMatchIn(message))
+            throw TopicActionRejectedException(message.take(180))
+        // An already-removed recommendation is the desired end state.
+        if (Regex("未点赞|没有点赞|还未点赞|未推荐|未评价").containsMatchIn(message))
+            return TopicActionResult(message.ifBlank { "已取消点赞" }, false)
+        if (Regex("已取消点赞|取消成功|取消点赞|操作成功").containsMatchIn(message))
+            return TopicActionResult(message.ifBlank { "已取消点赞" }, false)
+        return when (val state = recommendStateOnThread(ref)) {
+            false -> TopicActionResult("已取消点赞", false)
+            true -> throw TopicActionRejectedException("论坛未取消点赞，请刷新后重试")
+            null -> throw ForumException("论坛未确认取消点赞结果，请刷新后核对")
+        }
+    }
+
+    /** Read the personalized f_a/f_b footer marker after a silent plugin response. */
+    private suspend fun recommendStateOnThread(ref: String): Boolean? {
+        val body = html(ref).first
+        val viewer =
+            Regex("""discuz_uid\s*=\s*['"]?(\d+)""").find(body)?.groupValues?.get(1)
+                ?: Regex("""\buid\s*=\s*['"](\d+)['"]""").find(body)?.groupValues?.get(1)
+        if (viewer == "0") throw SessionExpiredException()
+        return withContext(Dispatchers.Default) {
+            ContentParser.recommendState(org.jsoup.Jsoup.parse(ContentParser.unwrap(body), ref))
+        }
     }
 
     /**
