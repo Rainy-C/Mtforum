@@ -989,6 +989,15 @@ fun ThreadScreen(
         }
     }
 
+    // The Comiis footer knows whether this account already recommended the
+    // thread. Sync it once per loaded page, but never override a tap in flight.
+    LaunchedEffect(detail?.tid, detail?.recommendState, loggedIn) {
+        val serverState = detail?.recommendState
+        if (loggedIn && serverState != null && actionInProgress == null) {
+            liked = serverState
+        }
+    }
+
     fun reply(pid: String? = null, author: String? = null) {
         if (!loggedIn) {
             onLogin()
@@ -1045,7 +1054,6 @@ fun ThreadScreen(
         }
         val tid = detail?.tid ?: return
         if (busy || actionInProgress != null) return
-        if (!favorite && liked) return
         // Update immediately before scheduling the network request. Both icons
         // remain visible without any loading UI or success toast.
         actionInProgress = favorite
@@ -1055,12 +1063,13 @@ fun ThreadScreen(
             favorited = !previouslyFavorited
             favoriteRevision++
         } else {
-            liked = true
+            liked = !previouslyLiked
         }
         scope.launch {
             try {
                 val result = when {
                     favorite && previouslyFavorited -> repository.unfavoriteThread(tid)
+                    !favorite && previouslyLiked -> repository.unrecommendThread(tid)
                     else -> repository.topicAction(tid, favorite)
                 }
                 if (favorite) favorited = result.selected else liked = result.selected
@@ -1123,6 +1132,12 @@ fun ThreadScreen(
         }
     }
 
+    val missingThread = error?.let {
+        it.contains("指定的主题不存在") || it.contains("主题不存在") ||
+            it.contains("已被删除") || it.contains("正在被审核")
+    } == true
+    val retryThread: () -> Unit = { refresh++ }
+
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         PageHeader("帖子", onBack) {
@@ -1146,7 +1161,12 @@ fun ThreadScreen(
                     ) {
                         error?.let { reason ->
                             item(key = "thread-error") {
-                                EmptyState("加载失败", reason, action = "重试", onAction = { refresh++ })
+                                EmptyState(
+                                    if (missingThread) "帖子不存在" else "加载失败",
+                                    reason,
+                                    action = if (missingThread) "返回" else "重试",
+                                    onAction = if (missingThread) onBack else retryThread,
+                                )
                             }
                         }
                         detail?.let { data ->

@@ -72,7 +72,7 @@ internal fun ThreadActionBar(
             ) {
                 GlassActionIcon(
                     if (liked) ThreadLikeSolid else MiuixIcons.Useful.Like,
-                    if (liked) "已点赞" else "点赞",
+                    if (liked) "取消点赞" else "点赞",
                     enabled, Modifier.weight(1f),
                     selected = liked, selectedColor = Color(0xFFE96666),
                     onClick = onLike,

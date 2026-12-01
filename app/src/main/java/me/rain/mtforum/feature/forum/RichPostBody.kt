@@ -24,9 +24,12 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import me.rain.mtforum.core.network.ContentParser
 import me.rain.mtforum.core.network.PostAttachments
 import me.rain.mtforum.core.network.PostBodyParser
@@ -42,14 +45,34 @@ fun RichPostBody(
     compact: Boolean = false,
     images: List<String> = emptyList(),
     quoteDepth: Int = 0,
+    allowGatedBlocks: Boolean = true,
 ) {
-    val sections = remember(html) { PostBodyParser.parse(html) }
+    val sectionsState = remember(html, allowGatedBlocks) {
+        mutableStateOf(
+            if (html.length <= 6_000) PostBodyParser.parse(html, allowGatedBlocks)
+            else emptyList()
+        )
+    }
+    LaunchedEffect(html, allowGatedBlocks) {
+        if (html.length > 6_000) {
+            sectionsState.value =
+                withContext(Dispatchers.Default) {
+                    PostBodyParser.parse(html, allowGatedBlocks)
+                }
+        }
+    }
+    val sections = sectionsState.value
     val context = LocalContext.current
-    val safeOpen: (String, String) -> Unit = remember(onOpen, context) { { title: String, url: String ->
-        if (url.startsWith("mailto:", ignoreCase = true) || url.startsWith("mqqwpa:", ignoreCase = true)) {
-            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-        } else onOpen(title, url)
-    } }
+    val latestOpen by rememberUpdatedState(onOpen)
+    val safeOpen: (String, String) -> Unit = remember(context) {
+        { title: String, url: String ->
+            if (url.startsWith("mailto:", ignoreCase = true) ||
+                url.startsWith("mqqwpa:", ignoreCase = true)
+            ) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            } else latestOpen(title, url)
+        }
+    }
     val color = MiuixTheme.colorScheme.onSurface
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp)) {
         sections.forEach { section ->
@@ -65,13 +88,18 @@ fun RichPostBody(
                     },
                 )
                 "quote" -> {
-                    val raw = ContentParser.clean(section.node.text())
-                    val heading = Regex("""^回复\s+.{1,45}?\s+发表于\s+[^\s]+\s*[^\s]*""")
-                        .find(raw)?.value
-                        ?: section.node.selectFirst(".quote_title, .quoteauthor, .comiis_quote_user")
-                            ?.text()?.trim()?.takeIf { it.isNotBlank() }
-                    val preview = raw.removePrefix(heading.orEmpty()).trim()
+                    // Keep the quote compact, but render it as annotated text so
+                    // links to the quoted post/thread remain tappable.
+                    val quoteText = remember(section.node, safeOpen) {
+                        annotated(section.node, safeOpen)
+                    }
+                    val quoteEmojis = remember(section.node) {
+                        ContentParser.smileyUrls(section.node)
+                    }
                     val stroke = MiuixTheme.colorScheme.onSurface.copy(alpha = .32f)
+                    // Long blocks (notably hidden content that the mobile theme
+                    // wraps like a quote) must not be cut down to a preview.
+                    val showFull = quoteText.length > 600
                     Column(
                         Modifier.fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
@@ -86,39 +114,48 @@ fun RichPostBody(
                             .padding(start = 12.dp, end = 12.dp, top = 9.dp, bottom = 9.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        if (!heading.isNullOrBlank()) BasicText(
-                            heading,
-                            style = TextStyle(fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary),
-                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                        )
-                        BasicText(
-                            preview.ifBlank { raw }.take(1200),
-                            style = TextStyle(fontSize = 13.sp, lineHeight = 19.sp,
-                                color = MiuixTheme.colorScheme.onSurface.copy(alpha = .75f)),
-                            maxLines = 3,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        RichText(
+                            text = quoteText,
+                            emojis = quoteEmojis,
+                            modifier = Modifier.fillMaxWidth(),
+                            style = TextStyle(
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = MiuixTheme.colorScheme.onSurface.copy(alpha = .75f),
+                            ),
+                            maxLines = if (showFull) Int.MAX_VALUE else 4,
+                            overflow = if (showFull) TextOverflow.Clip else TextOverflow.Ellipsis,
                         )
                     }
                 }
-                "hide", "free" -> Column(
-                    Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    BasicText(if (section.kind == "hide") {
-                        val prompt = section.node.text()
-                        when {
-                            "回复" in prompt && ("隐藏" in prompt || "可见" in prompt) -> "回复后可见"
-                            "登录" in prompt && ("隐藏" in prompt || "可见" in prompt) -> "登录后可见"
-                            "购买" in prompt && ("隐藏" in prompt || "可见" in prompt) -> "购买后可见"
-                            else -> "隐藏内容"
-                        }
-                    } else "免费内容",
-                        style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary))
-                    RichPostBody(section.node.html(), safeOpen, compact = true, quoteDepth = quoteDepth)
+                "hide", "free" -> {
+                    val hiddenHtml = remember(section.node) { section.node.html() }
+                    Column(
+                        Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface, RoundedCornerShape(12.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        BasicText(if (section.kind == "hide") {
+                            val prompt = section.node.text()
+                            when {
+                                "回复" in prompt && ("隐藏" in prompt || "可见" in prompt) -> "回复后可见"
+                                "登录" in prompt && ("隐藏" in prompt || "可见" in prompt) -> "登录后可见"
+                                "购买" in prompt && ("隐藏" in prompt || "可见" in prompt) -> "购买后可见"
+                                else -> "隐藏内容"
+                            }
+                        } else "免费内容",
+                            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary))
+                        RichPostBody(
+                            hiddenHtml,
+                            safeOpen,
+                            compact = true,
+                            quoteDepth = quoteDepth + 1,
+                            // Already inside a hidden block: never classify its
+                            // inner heading as another hidden block.
+                            allowGatedBlocks = false,
+                        )
+                    }
                 }
                 "attachment" -> PostAttachmentCard(section.node, section.link, safeOpen)
                 "divider" -> Spacer(Modifier.fillMaxWidth().height(1.dp)
@@ -142,9 +179,12 @@ fun RichPostBody(
                     }
             }
         }
-        val inlineImages = sections.flatMap { block ->
-            listOfNotNull(block.image) + block.node.select("img").mapNotNull { ContentParser.imageUrl(it) }
-        }.toSet()
+        val inlineImages = remember(sections) {
+            sections.flatMap { block ->
+                listOfNotNull(block.image) +
+                    block.node.select("img").mapNotNull { ContentParser.imageUrl(it) }
+            }.toSet()
+        }
         images.distinct().filterNot { it in inlineImages || PostAttachments.isFileIconUrl(it) }
             .forEach { PostImage(it, safeOpen) }
     }
@@ -163,6 +203,8 @@ private fun RichText(
     emojis: List<String>,
     modifier: Modifier,
     style: TextStyle,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
 ) {
     val emojiSize: TextUnit = (style.fontSize.value * 1.17f).sp
     val inline =
@@ -179,7 +221,14 @@ private fun RichText(
                     }
                 }
         }
-    BasicText(text, modifier, style = style, inlineContent = inline)
+    BasicText(
+        text,
+        modifier,
+        style = style,
+        inlineContent = inline,
+        maxLines = maxLines,
+        overflow = overflow,
+    )
 }
 
 @Composable
@@ -198,15 +247,68 @@ private fun PostImage(url: String, onOpen: (String, String) -> Unit, linkedUrl: 
 
 internal fun annotated(node: Node, onOpen: (String, String) -> Unit): AnnotatedString =
     buildAnnotatedString {
-        fun line() {
-            val current = toAnnotatedString().text
-            if (current.isNotEmpty() && !current.endsWith("\n\n")) append('\n')
+        // Track the tail locally. Calling toAnnotatedString() after every text
+        // node copies the whole growing string and makes long posts quadratic.
+        var lastChar: Char? = null
+        var trailingNewlines = 0
+        fun appendValue(value: String) {
+            if (value.isEmpty()) return
+            val current =
+                if (lastChar == null || lastChar == '\n' || lastChar == ' ')
+                    value.trimStart()
+                else value
+            if (current.isEmpty()) return
+            append(current)
+            lastChar = current.last()
+            trailingNewlines = if (lastChar == '\n') trailingNewlines + 1 else 0
         }
-        fun walk(n: Node) {
+        fun line() {
+            if (lastChar == null || trailingNewlines >= 2) return
+            append('\n')
+            lastChar = '\n'
+            trailingNewlines++
+        }
+        fun appendSmiley(url: String) {
+            appendInlineContent(url, "\uFFFC")
+            lastChar = '\uFFFC'
+            trailingNewlines = 0
+        }
+        val urlPattern = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+        fun appendPlain(value: String) = appendValue(value)
+        // Hidden content and quotes often carry bare URLs instead of <a> tags.
+        // Turn those into tappable links without touching text already inside an anchor.
+        fun appendLinks(value: String) {
+            var start = 0
+            for (match in urlPattern.findAll(value)) {
+                if (match.range.first > start)
+                    appendPlain(value.substring(start, match.range.first))
+                var url = match.value
+                val trailing = StringBuilder()
+                while (url.isNotEmpty() && url.last() in ".,;:!?)]}，。；：！？）】」』") {
+                    trailing.insert(0, url.last())
+                    url = url.dropLast(1)
+                }
+                if (url.length > "https://".length) {
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            url,
+                            styles =
+                                TextLinkStyles(
+                                    SpanStyle(textDecoration = TextDecoration.Underline)
+                                ),
+                            linkInteractionListener = { onOpen(url, url) },
+                        )
+                    ) { appendPlain(url) }
+                    if (trailing.isNotEmpty()) appendPlain(trailing.toString())
+                } else appendPlain(match.value)
+                start = match.range.last + 1
+            }
+            if (start < value.length) appendPlain(value.substring(start))
+        }
+        fun walk(n: Node, insideLink: Boolean = false) {
             if (n is TextNode) {
                 val value = n.wholeText.replace('\u00a0', ' ').replace(Regex("[ \t\r\n]+"), " ")
-                val current = toAnnotatedString().text
-                append(if (current.isEmpty() || current.last() == '\n' || current.last() == ' ') value.trimStart() else value)
+                if (insideLink) appendPlain(value) else appendLinks(value)
                 return
             }
             if (n !is Element) return
@@ -215,7 +317,7 @@ internal fun annotated(node: Node, onOpen: (String, String) -> Unit): AnnotatedS
             if (tag == "img") {
                 if (ContentParser.isAvatarImage(n)) return
                 if (ContentParser.isSmileyImage(n)) {
-                    ContentParser.imageUrl(n)?.let { appendInlineContent(it, "\uFFFC") }
+                    ContentParser.imageUrl(n)?.let { appendSmiley(it) }
                 }
                 return
             }
@@ -240,8 +342,8 @@ internal fun annotated(node: Node, onOpen: (String, String) -> Unit): AnnotatedS
                     )
                 )
             if (span != null) pushStyle(span)
-            if (tag == "li") append("• ")
-            n.childNodes().forEach(::walk)
+            if (tag == "li") appendValue("• ")
+            n.childNodes().forEach { walk(it, insideLink || tag == "a") }
             if (span != null) pop()
             if (link != null) pop()
             if (tag in listOf("p", "li", "div")) line()

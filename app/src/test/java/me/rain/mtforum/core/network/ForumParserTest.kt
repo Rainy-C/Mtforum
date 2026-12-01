@@ -16,6 +16,31 @@ class ForumParserTest {
         assertEquals("密码错误，请重试", ForumParser.message(body))
     }
 
+    @Test fun missingThreadPageKeepsTheForumExplanation() {
+        val body = """<html><body><div id="messagetext" class="alert_error">
+            <p>抱歉，指定的主题不存在或已被删除或正在被审核</p>
+            <script>document.write('按钮')</script></div></body></html>"""
+        assertEquals(
+            "抱歉，指定的主题不存在或已被删除或正在被审核",
+            ForumParser.message(body),
+        )
+    }
+
+    @Test fun mobileMissingThreadSkipsTheHiddenLoadingOverlay() {
+        val body = """<html><body>
+            <div class="comiis_loadings" style="display:none">
+                <p class="comiis_loadings_content">数据加载中</p>
+            </div>
+            <div class="comiis_password_top">
+                <p class="f_c">抱歉，指定的主题不存在或已被删除或正在被审核</p>
+            </div>
+        </body></html>"""
+        assertEquals(
+            "抱歉，指定的主题不存在或已被删除或正在被审核",
+            ForumParser.message(body),
+        )
+    }
+
     @Test fun detectsScriptInterstitialWithoutBody() {
         assertTrue(ForumParser.isChallenge("<html><script>location.reload()</script></html>", "text/html"))
         assertFalse(ForumParser.isChallenge("<html><body><div class='comiis_space_tx'>资料</div></body></html>", "text/html"))

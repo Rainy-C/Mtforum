@@ -24,21 +24,51 @@ internal object PostBodyParser {
         RegexOption.IGNORE_CASE,
     )
 
+    private val hiddenHeading = Regex(
+        """本帖隐藏|隐藏的内容|隐藏内容|回复后可见|回复可见|登录后可见|购买后可见""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private fun isGatedNotice(element: Element): Boolean {
+        // The fragment body wraps the real container. It must never become a
+        // second hidden block, otherwise rendering a hidden block recurses into
+        // its own inner HTML forever.
+        if (element.normalName() == "body") return false
         if (element.hasClass("bb-hide") || element.hasAttr("data-hide") &&
             element.attr("data-hide") == "true") return true
-        if (element.classNames().any {
-                it.contains("showhide", true) || it.contains("locked", true) ||
-                    it.equals("comiis_hide", true) || it.equals("comiis_hidebox", true)
-            } &&
-            element.text().length < 450) return true
+        val text = element.text()
+        val hiddenClass = element.classNames().any {
+            it.contains("showhide", true) || it.contains("replyhide", true) ||
+                it.equals("comiis_hide", true) || it.equals("comiis_hidebox", true) ||
+                it.contains("hidecontent", true) || it.contains("needreply", true) ||
+                it.contains("locked", true)
+        }
+        // Only a direct heading marks THIS element as the hidden container. An
+        // ancestor that merely contains a .showhide is not a second hidden block.
+        val heading =
+            element.children().firstOrNull {
+                it.normalName() in setOf("h3", "h4") ||
+                    it.hasClass("quote_title") || it.hasClass("quoteauthor") ||
+                    it.hasClass("comiis_quote_user") || it.hasClass("comiis_hide_tit")
+            }?.text()?.trim()
+        if (heading != null && hiddenHeading.containsMatchIn(heading)) return true
+        if (element.normalName() in setOf("h3", "h4") &&
+            hiddenHeading.containsMatchIn(text)) return true
+        val leading = text.trimStart()
+        val markedLeading =
+            leading.startsWith("本帖隐藏的内容") ||
+                leading.startsWith("回复后可见") ||
+                leading.startsWith("登录后可见") ||
+                leading.startsWith("购买后可见")
+        if (markedLeading && (hiddenClass || element.hasClass("comiis_quote"))) return true
+        if (hiddenClass && text.length < 450) return true
         // Only promote a known *notice* container; do not classify an ordinary
         // quotation merely because it discusses hidden posts.
         val possibleNotice = element.classNames().any {
             it.equals("comiis_quote", true) || it.contains("hide", true) ||
                 it.contains("needreply", true)
         }
-        return possibleNotice && element.text().length < 320 && gatedNotice.containsMatchIn(element.text())
+        return possibleNotice && text.length < 320 && gatedNotice.containsMatchIn(text)
     }
 
     private fun codeClass(element: Element): Boolean {
@@ -75,7 +105,7 @@ internal object PostBodyParser {
             samples.count { syntax.containsMatchIn(it) || unmistakable.containsMatchIn(it) } >= 2
     }
 
-    fun parse(html: String): List<Block> {
+    fun parse(html: String, allowGatedBlocks: Boolean = true): List<Block> {
         val blocks = mutableListOf<Block>()
         var text = Element("div")
         val seenAttachmentLinks = mutableSetOf<String>()
@@ -173,7 +203,7 @@ internal object PostBodyParser {
                     blocks += Block("code", node.clone())
                     return
                 }
-                isGatedNotice(node) || node.hasClass("bb-free") -> {
+                allowGatedBlocks && (isGatedNotice(node) || node.hasClass("bb-free")) -> {
                     flush()
                     blocks += Block(if (node.hasClass("bb-free")) "free" else "hide", node.clone())
                     return

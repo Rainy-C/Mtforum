@@ -53,6 +53,8 @@ data class TopicDetail(
     val next: String?,
     val previous: String?,
     val formhash: String?,
+    /** Comiis footer state: true when the current account has recommended this thread. */
+    val recommendState: Boolean? = null,
 )
 
 data class FieldOption(val label: String, val value: String)

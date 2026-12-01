@@ -30,9 +30,19 @@ object ForumParser {
         val html = Regex("<!\\[CDATA\\[(.*?)\\]\\]>", RegexOption.DOT_MATCHES_ALL)
             .find(raw)?.groupValues?.get(1) ?: raw
         val doc = Jsoup.parse(html)
-        doc.select("script,style,noscript").remove()
-        val text = (doc.selectFirst("#messagetext p, #messagetext, .alert_error, .alert_info, p")?.text()
-            ?: doc.body().text()).replace(Regex("\\s+"), " ").trim()
+        // Comiis keeps a hidden loading overlay early in the document; its
+        // "数据加载中" paragraph must never win over the real error message.
+        doc.select("script,style,noscript,.comiis_loadings").remove()
+        // Try the semantic containers in priority order. A comma selector
+        // would return whichever matching element appears first in the DOM.
+        val text =
+            listOf(
+                "#messagetext p", "#messagetext", ".alert_error", ".alert_info",
+                ".comiis_password_top p", ".comiis_password_top", ".comiis_tip", "p",
+            ).firstNotNullOfOrNull { selector ->
+                doc.selectFirst(selector)?.text()?.takeIf(String::isNotBlank)
+            }?.replace(Regex("\\s+"), " ")?.trim()
+                ?: doc.body().text().replace(Regex("\\s+"), " ").trim()
         if (text.isNotBlank()) return text.take(260)
         // Account endpoints also return script-only AJAX replies.
         val scriptMessage = Regex(
