@@ -8,12 +8,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import me.rain.mtforum.core.data.DailySignInStore
+import me.rain.mtforum.core.data.dailySignInSummary
 import me.rain.mtforum.core.network.ForumRepository
 import me.rain.mtforum.core.network.ContentLink
 import me.rain.mtforum.feature.forum.NativePageScreen
@@ -38,6 +46,22 @@ fun ProfileScreen(
     onAvatar: () -> Unit,
 ) {
     val p = state.profile
+    val context = LocalContext.current
+    val signInStore = remember(context) { DailySignInStore(context) }
+    val signInPreferences = remember(context) { DailySignInStore.preferences(context) }
+    val signInUid = p?.uid
+    var signInStatus by remember(signInUid) { mutableStateOf(signInStore.status(signInUid)) }
+    DisposableEffect(signInPreferences, signInUid) {
+        val listener =
+            android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+                signInStatus = signInStore.status(signInUid)
+            }
+        signInPreferences.registerOnSharedPreferenceChangeListener(listener)
+        onDispose {
+            signInPreferences.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+    }
+    val signInSummary = dailySignInSummary(signInStatus)
     fun open(title: String, path: String) {
         if (!state.loggedIn) onLogin() else onOpen(title, ForumRepository.BaseUrl + path)
     }
@@ -126,6 +150,14 @@ fun ProfileScreen(
                     ) {
                         Icon(MiuixNavigationIcons.Favorites, null, Modifier.size(26.dp))
                         Text("我的收藏", fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "收藏的帖子与版块",
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 Card(Modifier.weight(1f).clip(RoundedCornerShape(28.dp)).clickable { open("每日签到", "/k_misign-sign.html") }) {
@@ -135,6 +167,14 @@ fun ProfileScreen(
                     ) {
                         Icon(MiuixNavigationIcons.Months, null, Modifier.size(26.dp))
                         Text("每日签到", fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            signInSummary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
