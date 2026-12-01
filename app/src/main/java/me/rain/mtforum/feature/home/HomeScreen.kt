@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -17,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.draw.clipToBounds
@@ -29,10 +31,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import me.rain.mtforum.core.data.DailySignInStore
+import me.rain.mtforum.core.data.dailySignInIsDue
 import me.rain.mtforum.core.network.*
 import me.rain.mtforum.core.ui.*
 import me.rain.mtforum.core.ui.icons.*
@@ -47,6 +57,8 @@ import top.yukonga.miuix.kmp.extra.SuperDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private data class Route(val id: String, val kind: String, val title: String, val url: String = "")
+
+private data class SignInNotice(val success: Boolean, val message: String)
 
 private val routeSaver =
     listSaver<List<Route>, String>(
@@ -79,6 +91,12 @@ fun HomeScreen(account: AccountViewModel = viewModel()) {
     var selected by rememberSaveable { mutableIntStateOf(0) }
     val state by account.state.collectAsStateWithLifecycle()
     val verification by account.repository.verification.pending.collectAsStateWithLifecycle()
+    var signInNotice by remember { mutableStateOf<SignInNotice?>(null) }
+    LaunchedEffect(signInNotice) {
+        val current = signInNotice ?: return@LaunchedEffect
+        delay(if (current.success) 3_800 else 5_500)
+        if (signInNotice == current) signInNotice = null
+    }
     var stack by
         rememberSaveable(stateSaver = routeSaver) {
             mutableStateOf(listOf(Route("tabs", "tabs", "")))
@@ -101,6 +119,7 @@ fun HomeScreen(account: AccountViewModel = viewModel()) {
         navigating = false
     }
     val context = LocalContext.current
+    val dailySignInStore = remember(context) { DailySignInStore(context) }
     fun push(kind: String, title: String = "", url: String = "") {
         if (navigating) return
         navigating = true
@@ -420,6 +439,19 @@ fun HomeScreen(account: AccountViewModel = viewModel()) {
                     },
                     reloadToken = refreshRequests[route.id] ?: 0,
                     onLogin = ::login,
+                    onSignInSucceeded = { message ->
+                        // A manual check-in also satisfies today's automatic
+                        // attempt and keeps the profile status accurate.
+                        val uid = state.profile?.uid
+                        if (uid != null) {
+                            dailySignInStore.recordSuccess(
+                                uid,
+                                DailySignInStore.today(),
+                                DailySignInStore.nowTime(),
+                                message,
+                            )
+                        }
+                    },
                 )
             "image",
             "download" ->
@@ -507,6 +539,42 @@ fun HomeScreen(account: AccountViewModel = viewModel()) {
                 }
             }
         }
+        signInNotice?.let { notice ->
+            Column(
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 88.dp, start = 24.dp, end = 24.dp)
+                    .background(MiuixTheme.colorScheme.surface, RoundedCornerShape(18.dp))
+                    .clickable { signInNotice = null }
+                    .padding(horizontal = 18.dp, vertical = 11.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    if (notice.success) "自动签到成功" else "自动签到失败",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (notice.success) Color(0xFF2E7D32) else Color(0xFFB3261E),
+                )
+                val detail = notice.message.takeUnless {
+                    it.isBlank() || it == "签到成功" || it == "自动签到成功"
+                }
+                if (detail != null) Text(
+                    detail,
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        AutoDailySignIn(
+            account = account,
+            loggedIn = state.loggedIn,
+            uid = state.profile?.uid,
+            onNotice = { success, message -> signInNotice = SignInNotice(success, message) },
+        )
         SuperDialog(
             show = logout,
             title = "退出登录",
@@ -523,6 +591,102 @@ fun HomeScreen(account: AccountViewModel = viewModel()) {
         }
         verification?.let { VerificationHost(it, account.repository) }
         AutoUpdateCheck()
+    }
+}
+
+/**
+ * Signs the current account in once per local calendar day.
+ *
+ * Runs only after a saved session and a profile UID are available. Network or
+ * verification failures stay silent and leave the date unrecorded, so the next
+ * launch can retry without interrupting reading with an error dialog.
+ */
+@Composable
+private fun AutoDailySignIn(
+    account: AccountViewModel,
+    loggedIn: Boolean,
+    uid: String?,
+    onNotice: (Boolean, String) -> Unit,
+) {
+    val context = LocalContext.current
+    val store = remember(context) { DailySignInStore(context) }
+    val preferences = remember(context) { DailySignInStore.preferences(context) }
+    var enabled by remember {
+        mutableStateOf(preferences.getBoolean(DailySignInStore.KeyAuto, true))
+    }
+    DisposableEffect(preferences) {
+        val listener =
+            android.content.SharedPreferences.OnSharedPreferenceChangeListener { changed, key ->
+                if (key == DailySignInStore.KeyAuto) enabled = changed.getBoolean(key, true)
+            }
+        preferences.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    // A process can stay alive overnight. Re-check whenever the app returns to
+    // the foreground instead of waiting for the next cold start.
+    val owner = LocalLifecycleOwner.current
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+
+    val attempted = remember { mutableSetOf<String>() }
+    val scope = rememberCoroutineScope()
+    val target = uid?.takeIf { loggedIn }
+    LaunchedEffect(target, enabled, resumeTick) {
+        if (!enabled || target == null) return@LaunchedEffect
+        val today = DailySignInStore.today()
+        if (!dailySignInIsDue(store.lastDate(target), today)) return@LaunchedEffect
+        val attemptKey = "$target:$today"
+        if (attemptKey in attempted) return@LaunchedEffect
+        // Let the home feed's own requests start first; the repository already
+        // paces all forum traffic.
+        delay(2_500)
+        if (!attempted.add(attemptKey)) return@LaunchedEffect
+        if (!dailySignInIsDue(store.lastDate(target), today)) return@LaunchedEffect
+        // Run in the composition scope: a later foreground event must not
+        // cancel a sign-in request that may already have reached the server.
+        scope.launch {
+            try {
+                val message = account.repository.signIn()
+                val confirmation = message.ifBlank { "签到成功" }
+                store.recordSuccess(
+                    target,
+                    today,
+                    DailySignInStore.nowTime(),
+                    confirmation,
+                )
+                onNotice(true, confirmation)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SessionExpiredException) {
+                // AccountViewModel handles an expired session. Still tell the
+                // user why the automatic check-in did not complete.
+                val message = e.readable()
+                store.recordFailure(
+                    target,
+                    today,
+                    DailySignInStore.nowTime(),
+                    message,
+                )
+                onNotice(false, message)
+            } catch (e: Exception) {
+                android.util.Log.w("MtForumDailySignIn", "Automatic sign-in failed", e)
+                val message = e.readable()
+                store.recordFailure(
+                    target,
+                    today,
+                    DailySignInStore.nowTime(),
+                    message,
+                )
+                onNotice(false, message)
+            }
+        }
     }
 }
 

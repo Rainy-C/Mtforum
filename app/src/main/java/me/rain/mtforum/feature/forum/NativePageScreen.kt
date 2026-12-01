@@ -43,6 +43,7 @@ fun NativePageScreen(
     bottomInset: Boolean = false,
     onOpen: (String, String) -> Unit,
     onChanged: () -> Unit = {},
+    onSignInSucceeded: (String) -> Unit = {},
     showHeader: Boolean = true,
     onLogin: () -> Unit = {},
     reloadToken: Int = 0,
@@ -230,6 +231,7 @@ fun NativePageScreen(
                                     loading = true
                                     try {
                                         feedback = repository.signIn()
+                                        onSignInSucceeded(feedback.orEmpty())
                                         onChanged()
                                         refreshCurrent()
                                     } catch (e: CancellationException) {
